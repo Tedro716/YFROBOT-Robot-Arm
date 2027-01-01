@@ -34,6 +34,8 @@ class ArmGUI:
         self.saved = {}
         self.selected_servo = tk.IntVar(value=1)
         self.selected_slot = tk.StringVar(value="1")
+        # Safety default: require confirmation before recalling a saved pose.
+        self.play_pose_without_prompt = tk.BooleanVar(value=False)
         self.slot_buttons = {}
         self.port_text = tk.StringVar()
         self.status_text = tk.StringVar(value="Disconnected")
@@ -232,25 +234,32 @@ class ArmGUI:
             memory,
             text="A slot stores the current six-joint pose. A check mark means the slot is saved."
         ).grid(row=0, column=0, sticky="w")
-        slots = ttk.Frame(memory)
-        slots.grid(row=1, column=0, sticky="ew", pady=5)
-        for slot in range(1, 26):
-            button = ttk.Button(
-                slots, text=str(slot), width=5,
-                command=lambda s=slot: self.select_slot(s)
-            )
-            button.grid(row=(slot - 1) // 5, column=(slot - 1) % 5,
-                        padx=2, pady=2, sticky="ew")
-            self.slot_buttons[slot] = button
-        for column in range(5):
-            slots.columnconfigure(column, weight=1)
+        self.slot_notebook = ttk.Notebook(memory)
+        self.slot_notebook.grid(row=1, column=0, sticky="ew", pady=5)
+        for page_number in range(4):
+            first_slot = page_number * 25 + 1
+            last_slot = first_slot + 24
+            slots = ttk.Frame(self.slot_notebook, padding=4)
+            self.slot_notebook.add(
+                slots, text="{}–{}".format(first_slot, last_slot))
+            for slot in range(first_slot, last_slot + 1):
+                button = ttk.Button(
+                    slots, text=str(slot), width=5,
+                    command=lambda s=slot: self.select_slot(s)
+                )
+                button.grid(row=(slot - first_slot) // 5,
+                            column=(slot - first_slot) % 5,
+                            padx=2, pady=2, sticky="ew")
+                self.slot_buttons[slot] = button
+            for column in range(5):
+                slots.columnconfigure(column, weight=1)
 
         slot_buttons = ttk.Frame(memory)
         slot_buttons.grid(row=2, column=0, sticky="ew", pady=(3, 7))
         ttk.Label(slot_buttons, text="Selected slot:").pack(side="left", padx=(0, 4))
         self.slot_selector = ttk.Combobox(
             slot_buttons, textvariable=self.selected_slot,
-            values=[str(slot) for slot in range(1, 26)],
+            values=[str(slot) for slot in range(1, 101)],
             state="readonly", width=4
         )
         self.slot_selector.pack(side="left", padx=(0, 6))
@@ -262,12 +271,17 @@ class ArmGUI:
         ttk.Button(slot_buttons, text="Move to pose", command=self.recall_slot).pack(side="left", padx=2)
         ttk.Button(slot_buttons, text="Delete pose", command=self.delete_slot).pack(side="left", padx=2)
         ttk.Button(slot_buttons, text="Add as sequence step", command=self.add_to_sequence).pack(side="left", padx=2)
+        ttk.Checkbutton(
+            memory,
+            text="Play selected pose without confirmation (unchecked = ask first)",
+            variable=self.play_pose_without_prompt
+        ).grid(row=3, column=0, sticky="w", pady=(0, 6))
 
         ttk.Button(memory, text="Delete Poses", command=self.delete_all_poses).grid(
-            row=3, column=0, sticky="ew", pady=(0, 8))
+            row=4, column=0, sticky="ew", pady=(0, 8))
 
         movement_options = ttk.LabelFrame(memory, text="How should the arm move between poses?", padding=8)
-        movement_options.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        movement_options.grid(row=5, column=0, sticky="ew", pady=(0, 8))
         ttk.Checkbutton(
             movement_options,
             text="Move all six servos together (uncheck for one at a time)",
@@ -501,6 +515,7 @@ class ArmGUI:
         self.advanced_tree.tag_configure("repeat_range", background="#e8f2ff")
         self.advanced_tree.tag_configure("repeat_start", background="#d5e8ff")
         self.advanced_tree.tag_configure("repeat_end", background="#d5e8ff")
+        self.advanced_tree.tag_configure("current_step", background="#b8e6bd", foreground="#123b18")
         self.advanced_tree.grid(row=0, column=0, sticky="nsew")
         self.loop_status_text = tk.StringVar(value="No repeat range active")
         ttk.Label(editor, textvariable=self.loop_status_text, foreground="#175a9b").grid(
@@ -606,6 +621,8 @@ class ArmGUI:
                 else:
                     repeat_text = "↻ ×{}".format(loop[2])
                     tags = ("repeat_range",)
+            if self.advanced_playing and i - 1 == self.advanced_step_index:
+                tags = tags + ("current_step",)
             self.advanced_tree.insert(
                 "", "end", iid=str(i - 1),
                 values=(i, repeat_text, slot, "{:.1f}".format(meta["delay"]), meta["speed"], meta["smooth"], branch),
@@ -949,7 +966,7 @@ class ArmGUI:
         loop = list(self.advanced_loop) if self.advanced_loop else None
         self.saved_sequences[name] = {
             "sequence": list(self.sequence),
-            "poses": {str(slot): list(self.saved[slot]) for slot in sorted(set(self.sequence))},
+            "poses": {str(slot): list(values) for slot, values in sorted(self.saved.items())},
             "steps": [dict(step) for step in self.advanced_steps],
             "loop": loop
         }
@@ -973,7 +990,7 @@ class ArmGUI:
         if "poses" in item:
             try:
                 poses = {int(k): [int(x) for x in v] for k, v in item["poses"].items()}
-                if not all(1 <= k <= 25 and self.valid_position(v) for k, v in poses.items()):
+                if not all(1 <= k <= 100 and self.valid_position(v) for k, v in poses.items()):
                     raise ValueError
             except (TypeError, ValueError, AttributeError):
                 messagebox.showerror("Invalid saved sequence", "The stored poses are invalid.")
@@ -1116,8 +1133,16 @@ class ArmGUI:
     def _send_advanced_step(self):
         if not self.advanced_playing: return
         if self.advanced_step_index>=len(self.sequence):
-            self.advanced_playing=False; self.advanced_status.set("Sequence completed"); return
+            self.advanced_playing=False
+            self.advanced_status.set("Sequence completed")
+            self.refresh_advanced_tree()
+            return
         i=self.advanced_step_index; slot=self.sequence[i]; meta=self.advanced_steps[i]
+        self.refresh_advanced_tree()
+        if hasattr(self, "advanced_tree") and self.advanced_tree.exists(str(i)):
+            self.advanced_tree.selection_set(str(i))
+            self.advanced_tree.focus(str(i))
+            self.advanced_tree.see(str(i))
         speed=max(1,min(10,int(meta["speed"])))
         move_interval=70-(speed-1)*6
         self.send("SETTINGS,{},{},{}".format(move_interval,min(120,move_interval+10),self.step_smoothness(meta)))
@@ -1185,22 +1210,142 @@ class ArmGUI:
         self.advanced_playing=False
         self.advanced_single_busy=False
         self.stop_all()
+        self.refresh_advanced_tree()
         self.advanced_status.set("Advanced playback stopped")
 
     def open_jog_window(self):
         if self.jog_window and self.jog_window.winfo_exists():
-            self.jog_window.deiconify(); self.jog_window.lift(); return
-        win=tk.Toplevel(self.root); self.jog_window=win
-        win.title("Manual Jog Controls"); win.geometry("340x330")
-        win.protocol("WM_DELETE_WINDOW",lambda:(self.stop_jog(),win.destroy()))
-        ttk.Label(win,text="Select a joint in the Main Controls tab.").pack(pady=8)
-        pad=ttk.Frame(win); pad.pack(pady=12)
-        self.make_hold_button(pad,"▲",0,1,1)
-        self.make_hold_button(pad,"◀",1,0,-1)
-        ttk.Label(pad,text="JOG",width=8,anchor="center").grid(row=1,column=1,padx=8,pady=6)
-        self.make_hold_button(pad,"▶",1,2,1)
-        self.make_hold_button(pad,"▼",2,1,-1)
-        ttk.Button(win,text="STOP ALL MOVEMENT  (Esc)",command=self.stop_all).pack(fill="x",padx=20,pady=12)
+            self.jog_window.deiconify()
+            self.jog_window.attributes("-topmost", True)
+            self.jog_window.lift()
+            return
+
+        win = tk.Toplevel(self.root)
+        self.jog_window = win
+        win.title("Manual Control — Jog & Saved Poses")
+        # Keep the manual controls visible above the main application and other windows.
+        win.attributes("-topmost", True)
+        win.geometry("430x570")
+        win.minsize(390, 520)
+        win.protocol("WM_DELETE_WINDOW", lambda: (self.stop_jog(), win.destroy()))
+
+        # Joint selection lives in this window so the user never needs to
+        # switch back to Main Controls while manually positioning the arm.
+        joint_box = ttk.LabelFrame(win, text="1. Choose a joint", padding=10)
+        joint_box.pack(fill="x", padx=12, pady=(12, 6))
+        for index, name in enumerate(SERVO_NAMES, start=1):
+            ttk.Radiobutton(
+                joint_box, text=name, value=index, variable=self.selected_servo
+            ).grid(row=(index - 1) // 3, column=(index - 1) % 3,
+                   sticky="w", padx=8, pady=5)
+
+        jog_box = ttk.LabelFrame(win, text="2. Manual jog", padding=10)
+        jog_box.pack(fill="x", padx=12, pady=6)
+        ttk.Label(
+            jog_box,
+            text="Press and hold an arrow to move the selected joint. Release to stop.",
+            wraplength=370, justify="left"
+        ).pack(anchor="w")
+        pad = ttk.Frame(jog_box)
+        pad.pack(pady=12)
+        self.make_hold_button(pad, "▲", 0, 1, 1)
+        self.make_hold_button(pad, "◀", 1, 0, -1)
+        ttk.Label(pad, text="JOG", width=8, anchor="center").grid(
+            row=1, column=1, padx=8, pady=6)
+        self.make_hold_button(pad, "▶", 1, 2, 1)
+        self.make_hold_button(pad, "▼", 2, 1, -1)
+
+        pose_box = ttk.LabelFrame(win, text="3. Saved pose controls", padding=10)
+        pose_box.pack(fill="x", padx=12, pady=6)
+        self.manual_pose_status = tk.StringVar(value="Selected pose: none")
+        ttk.Label(pose_box, textvariable=self.manual_pose_status).pack(anchor="w", pady=(0, 8))
+
+        nav = ttk.Frame(pose_box)
+        nav.pack(fill="x", pady=3)
+        ttk.Button(
+            nav, text="◀ Previous pose", command=lambda: self.step_saved_pose(-1)
+        ).pack(side="left", expand=True, fill="x", padx=(0, 4))
+        ttk.Button(
+            nav, text="Next pose ▶", command=lambda: self.step_saved_pose(1)
+        ).pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+        ttk.Button(
+            pose_box, text="▶  PLAY SELECTED POSE", command=self.recall_slot
+        ).pack(fill="x", pady=(7, 4), ipady=4)
+        ttk.Button(
+            pose_box, text="Save current position to next empty slot",
+            command=self.save_to_next_open_slot
+        ).pack(fill="x", pady=4, ipady=3)
+        ttk.Label(
+            pose_box,
+            text="The save button automatically uses the first empty slot (1–100). "
+                 "Next/Previous changes the selected saved pose; Play moves the arm to it.",
+            wraplength=370, justify="left"
+        ).pack(anchor="w", pady=(5, 0))
+
+        ttk.Button(
+            win, text="STOP ALL MOVEMENT  (Esc)", command=self.stop_all
+        ).pack(fill="x", padx=12, pady=(8, 12), ipady=3)
+        self.update_manual_pose_status()
+
+    def update_manual_pose_status(self):
+        if not hasattr(self, "manual_pose_status"):
+            return
+        try:
+            slot = int(self.selected_slot.get())
+        except (TypeError, ValueError):
+            return
+        if slot in self.saved:
+            self.manual_pose_status.set("Selected pose: Slot {}  ✓".format(slot))
+        else:
+            self.manual_pose_status.set("Selected pose: Slot {} (empty)".format(slot))
+
+    def step_saved_pose(self, direction):
+        """Select the next or previous populated pose slot, wrapping at the ends."""
+        available = sorted(self.saved)
+        if not available:
+            self.status_text.set("No saved poses are available yet")
+            self.update_manual_pose_status()
+            return
+        current = int(self.selected_slot.get())
+        if current in available:
+            index = available.index(current)
+            next_index = (index + direction) % len(available)
+        elif direction > 0:
+            next_index = next((i for i, slot in enumerate(available) if slot > current), 0)
+        else:
+            next_index = next((i for i in range(len(available) - 1, -1, -1)
+                               if available[i] < current), len(available) - 1)
+        self.select_slot(available[next_index])
+        self.update_manual_pose_status()
+
+    def save_to_next_open_slot(self):
+        if not self.connection or not self.connection.is_open:
+            messagebox.showwarning("Not connected", "Connect to the Pico before saving a position.")
+            return
+        available = next((slot for slot in range(1, 101) if slot not in self.saved), None)
+        if available is None:
+            messagebox.showwarning(
+                "All pose slots are full",
+                "All 100 saved pose slots are in use. Delete a pose before saving another."
+            )
+            return
+        self.send("STATUS")
+        self.root.after(150, lambda slot=available: self._save_to_open_slot_after_status(slot))
+
+    def _save_to_open_slot_after_status(self, slot):
+        # Recheck in case another action filled the slot while STATUS was pending.
+        if slot in self.saved:
+            slot = next((number for number in range(1, 101) if number not in self.saved), None)
+        if slot is None:
+            messagebox.showwarning("All pose slots are full", "All 100 saved pose slots are in use.")
+            return
+        self.saved[slot] = self.positions.copy()
+        if self.write_positions():
+            self.select_slot(slot)
+            self.refresh_slot_display()
+            self.update_manual_pose_status()
+            self.status_text.set("Saved current position to first open slot {}".format(slot))
 
     def make_hold_button(self, parent, label, row, col, direction):
         button = ttk.Button(parent, text=label, width=9)
@@ -1265,7 +1410,7 @@ class ArmGUI:
                         values = [int(x) for x in parts[1:]]
                     except ValueError:
                         continue
-                    if 1 <= slot <= 25 and self.valid_position(values):
+                    if 1 <= slot <= 100 and self.valid_position(values):
                         self.saved[slot] = values
         except OSError:
             pass
@@ -1291,12 +1436,15 @@ class ArmGUI:
     def select_slot(self, slot):
         """Select the active memory slot."""
         self.selected_slot.set(str(slot))
+        if hasattr(self, "slot_notebook"):
+            self.slot_notebook.select((slot - 1) // 25)
         for number, button in self.slot_buttons.items():
             button.state(["pressed"] if number == slot else ["!pressed"])
         if slot in self.saved:
             self.status_text.set("Selected saved position {}".format(slot))
         else:
             self.status_text.set("Slot {} is empty — save a position here first".format(slot))
+        self.update_manual_pose_status()
 
     def refresh_slot_display(self):
         """Show which of the 25 memory slots contain saved positions."""
@@ -1304,6 +1452,9 @@ class ArmGUI:
         for slot, button in self.slot_buttons.items():
             button.configure(text="{}  ✓".format(slot) if slot in self.saved else str(slot))
             button.state(["pressed"] if slot == active else ["!pressed"])
+        if hasattr(self, "slot_notebook"):
+            self.slot_notebook.select((active - 1) // 25)
+        self.update_manual_pose_status()
         self.refresh_sequence_display()
 
     def refresh_sequence_display(self):
@@ -1456,8 +1607,11 @@ class ArmGUI:
         if not self.valid_position(self.saved[slot]):
             messagebox.showerror("Position outside limits", "This saved position exceeds the current shoulder limit.")
             return
-        if not messagebox.askyesno("Recall position", "Move the arm to saved slot {}?".format(slot)):
-            return
+        if not self.play_pose_without_prompt.get():
+            if not messagebox.askyesno(
+                    "Recall position", "Move the arm to saved slot {}?".format(slot),
+                    parent=self.root, default="no"):
+                return
         self.sequence_playing = False
         self.send_motion_settings()
         self.current_move_kind = "recall"
