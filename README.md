@@ -12,7 +12,7 @@ This project expands the original Makerfabs control software with a more versati
 ## Features
 
 - **6 Independent Servo Controls:** Control the base, shoulder, elbow, two wrist axes, and gripper.
-- **Position Saving:** Save and recall up to 25 different arm positions.
+- **Position Saving:** Save and recall up to 100 different arm positions.
 - **Advanced Sequence Builder:** Create, edit, save, and replay complete movement sequences.
 - **Sequence Timeline:** Organize movements and play individual steps.
 - **Repeat Movements:** Repeat selected ranges of steps within a sequence.
